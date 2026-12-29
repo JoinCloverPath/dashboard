@@ -517,6 +517,8 @@
                         <button class="etg-copy-btn" id="copyBtn" onclick="copyTemplate()">Copy</button>
                     </div>
 
+                    <div id="etgSaveNote" role="status" style="font-size:13px;line-height:1.5;color:#666;margin:0 0 16px"></div>
+
                     <div class="etg-actions-row">
                         <button class="etg-variation-btn" onclick="generateTemplate(true)">Try Another Variation</button>
                     </div>
@@ -541,27 +543,21 @@
     // ── Auth ───────────────────────────────────────────────────────────────────
     var etgCurrentUser    = null;
     var etgCurrentProfile = null;
+    var etgReady = null;
 
     async function etgInitAuth() {
         try {
             // Prefer globals set by the site-wide footer script if present
-            if (window.cpSupabase) {
-                var s1 = await window.cpSupabase.auth.getSession();
-                if (s1 && s1.data && s1.data.session && s1.data.session.user) {
-                    etgCurrentUser = s1.data.session.user;
-                    etgCurrentProfile = window.cpEntitlement;
-                }
-            } else {
-                var s2 = await etgSupabase.auth.getSession();
-                if (s2 && s2.data && s2.data.session && s2.data.session.user) {
-                    etgCurrentUser = s2.data.session.user;
-                    var pRes = await etgSupabase
-                        .from('profiles')
-                        .select('organization_id, email')
-                        .eq('id', etgCurrentUser.id)
-                        .maybeSingle();
-                    etgCurrentProfile = pRes && pRes.data ? pRes.data : null;
-                }
+            if (window.cpSupabase) etgSupabase = window.cpSupabase;
+            var s2 = await etgSupabase.auth.getSession();
+            if (s2 && s2.data && s2.data.session && s2.data.session.user) {
+                etgCurrentUser = s2.data.session.user;
+                var pRes = await etgSupabase
+                    .from('profiles')
+                    .select('organization_id, email')
+                    .eq('id', etgCurrentUser.id)
+                    .maybeSingle();
+                etgCurrentProfile = pRes && pRes.data ? pRes.data : null;
             }
         } catch (_) {}
     }
@@ -585,7 +581,8 @@
         // Require a fully-loaded profile — RLS WITH CHECK requires exact matches
         // on user_email and organization_id against profiles. Skipping the write
         // is safer than sending mismatched values that will be rejected anyway.
-        if (!etgCurrentUser || !etgCurrentProfile || !etgCurrentProfile.email) return;
+        await etgReady;   // a quick click can land before the login check finishes
+        if (!etgCurrentUser || !etgCurrentProfile || !etgCurrentProfile.email) return null;
 
         var templateType = EMAIL_TYPE_TO_TEMPLATE[emailType] || 'other';
         var recipient    = (recipientRole && recipientRole.trim()) ? recipientRole.trim() : null;
@@ -597,11 +594,51 @@
                 organization_id: etgCurrentProfile.organization_id || null,
                 template_type:   templateType,
                 recipient_role:  recipient
-            });
+            }).select('id').single();
             if (res && res.error) console.warn('[email_template_events] insert failed:', res.error);
+            return res && res.data ? res.data.id : null;
         } catch (err) {
             console.warn('[email_template_events] insert threw:', err);
         }
+    }
+
+    // ── Full text, private to the student ──────────────────────────────────────
+    // Goes to saved_work, never to the events table: school staff can read that table.
+    // Each different version the student sees is kept, so trying another one never loses the first.
+    var etgWork = null, etgQueue = Promise.resolve();
+    function etgStartWork(eventPromise, content, text) {
+        etgWork = { eventId: null, event: eventPromise, content: content, count: 0 };
+        content.versions = [];
+        etgAddVersion(text);
+    }
+    function etgAddVersion(text) {
+        var work = etgWork;
+        if (!work || work.content.versions.indexOf(text) !== -1) return;
+        work.content.versions.push(text);
+        var snapshot = JSON.parse(JSON.stringify(work.content));
+        etgNote('Saving...');
+        etgQueue = etgQueue.then(async function() {
+            var ok = false;
+            try {
+                if (!work.eventId) work.eventId = await work.event;
+                if (work.eventId && etgCurrentUser) {
+                    var res = await etgSupabase.from('saved_work').upsert(
+                        { user_id: etgCurrentUser.id, event_id: work.eventId, kind: 'email_template', content: snapshot },
+                        { onConflict: 'user_id,event_id' });
+                    if (res.error) console.warn('[saved_work] save failed:', res.error);
+                    ok = !res.error;
+                }
+            } catch (err) { console.warn('[saved_work] save threw:', err); }
+            if (work === etgWork) etgNote(ok ? 'Saved to your Activity, so you can reopen it from your dashboard any time. Career services can\u2019t see this text.' : 'We couldn\u2019t save this one. Copy it before you leave this page.', !ok);
+        });
+    }
+    function etgNote(text, failed) {
+        var el = document.getElementById('etgSaveNote');
+        el.textContent = text;
+        el.style.color = failed ? '#8a5a10' : '#666';
+        el.style.fontWeight = failed ? '600' : '400';
+        // only when the new line is cut off, so the frame never creeps taller
+        if (window.etgReportHeight && document.documentElement.scrollHeight > window.innerHeight) window.etgReportHeight();
     }
 
     var currentTone = 'formal';
@@ -1765,7 +1802,11 @@
             // does not represent a new email draft, so those clicks are skipped.
             if (!nextVariation) {
                 var recipientRole = document.getElementById('theirRole').value.trim();
-                logEmailTemplate(emailType, recipientRole);
+                etgStartWork(logEmailTemplate(emailType, recipientRole), {
+                    v: 1, subject: entry.subject || '', to: data.theirName, company: data.theirCompany, tips: entry.tips || []
+                }, body);
+            } else {
+                etgAddVersion(body);
             }
 
             setTimeout(function() {
@@ -1775,6 +1816,20 @@
         }, 350);
     }
 
+  // Copies text even where the page around this one has not allowed clipboard access.
+  function cpCopy(text) {
+    function manual() {
+      return new Promise(function(ok, no) {
+        var y = window.scrollY, a = document.activeElement, t = document.createElement('textarea'), done = false;
+        t.value = text; t.setAttribute('readonly', ''); t.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px';
+        document.body.appendChild(t); t.focus({ preventScroll: true }); t.select(); t.setSelectionRange(0, text.length);
+        try { done = document.execCommand('copy'); } catch (err) {}
+        t.remove(); if (a && a.focus) a.focus({ preventScroll: true }); if (window.scrollY !== y) window.scrollTo(0, y);
+        if (done) ok(); else no(new Error('copy blocked'));
+      });
+    }
+    return navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(text).catch(manual) : manual();
+  }
     function copyTemplate() {
         var subjectBlock = document.getElementById('subjectBlock');
         var subjectText = document.getElementById('subjectText').textContent;
@@ -1785,7 +1840,7 @@
             ? 'Subject: ' + subjectText + '\n\n' + bodyText
             : bodyText;
 
-        navigator.clipboard.writeText(fullText).then(function() {
+        cpCopy(fullText).then(function() {
             var orig = copyBtn.textContent;
             copyBtn.textContent = 'Copied!';
             copyBtn.classList.add('copied');
@@ -1819,7 +1874,7 @@
     })();
 
     // Init auth on module load
-    etgInitAuth();
+    etgReady = etgInitAuth();
 </script>
 </body>
 </html>

@@ -80,6 +80,19 @@
 .ipg-error{background:#fff8f8;border:1.5px solid #fca5a5;border-radius:10px;padding:16px 20px;font-size:14px;color:#b91c1c;display:none;margin-top:12px}
 .ipg-hidden{display:none}
 @media(max-width:640px){.ipg-card{padding:32px 24px}.ipg-title{font-size:28px}.ipg-row{grid-template-columns:1fr}.ipg-q-body{padding-left:22px}}
+.ipg-tools{display:flex;align-items:center;flex-wrap:wrap;gap:10px 14px;margin:0 0 24px}
+.ipg-tool-btn{background:#fff;border:1.5px solid #e0e0e0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;font-family:inherit;color:#1a1a1a;cursor:pointer;transition:border-color .18s,color .18s}
+.ipg-tool-btn:hover{border-color:#008208;color:#008208}
+.ipg-save-note{font-size:13px;color:#666;line-height:1.5;flex:1;min-width:220px}
+.ipg-save-note.failed{color:#8a5a10;font-weight:600}
+#cpPrint{display:none}
+@media print{
+html.cp-printing,html.cp-printing body{background:#fff!important;height:auto!important;overflow:visible!important}
+html.cp-printing body>*:not(#cpPrint){display:none!important}
+html.cp-printing #cpPrint{display:block;font-family:'Inter',-apple-system,BlinkMacSystemFont,sans-serif;color:#1a1a1a;font-size:11pt;line-height:1.5}
+#cpPrint h1{font-size:18pt;margin:0 0 4pt}#cpPrint .m{color:#555;margin:0 0 14pt}#cpPrint h2{font-size:13pt;color:#008208;margin:16pt 0 6pt;break-after:avoid}
+#cpPrint .i{break-inside:avoid;margin:0 0 9pt}#cpPrint h3{font-size:11pt;margin:0 0 2pt}#cpPrint p{margin:0}#cpPrint ul{margin:0;padding-left:16pt}#cpPrint li{margin:0 0 4pt}#cpPrint .t{white-space:pre-wrap}
+}
 </style>
 </head>
 <body>
@@ -227,6 +240,11 @@
     <div class="ipg-results-header">
       <div class="ipg-results-role" id="ipg-results-title"></div>
       <div class="ipg-results-meta" id="ipg-results-meta"></div>
+    </div>
+    <div class="ipg-tools">
+      <button type="button" class="ipg-tool-btn" id="ipg-print">Print</button>
+      <button type="button" class="ipg-tool-btn" id="ipg-copy">Copy all</button>
+      <span class="ipg-save-note" id="ipg-save-note" role="status"></span>
     </div>
     <div id="ipg-company-cta" class="ipg-hidden"></div>
     <div class="ipg-tabs">
@@ -851,7 +869,7 @@ function getCompanyNote(company) {
   // ── Supabase Config ────────────────────────────────────────────────────────
   const SUPABASE_URL      = 'https://clhuplhaejneecbyhphh.supabase.co';
   const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImNsaHVwbGhhZWpuZWVjYnlocGhoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjA2Mzc5OTksImV4cCI6MjA3NjIxMzk5OX0.ropRR6Izmcy1sRV5v9HDDvBTlCTTGnJcLUvdSyYloBI';
-  const supabaseClient    = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  let supabaseClient      = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
   // ── Auth ───────────────────────────────────────────────────────────────────
   let currentUser    = null;
@@ -860,20 +878,16 @@ function getCompanyNote(company) {
   async function initAuth() {
       try {
           // Prefer globals set by the site-wide footer script if present
-          if (window.cpSupabase) {
-              const { data: { session } } = await window.cpSupabase.auth.getSession();
-              if (session?.user) { currentUser = session.user; currentProfile = window.cpEntitlement; }
-          } else {
-              const { data: { session } } = await supabaseClient.auth.getSession();
-              if (session?.user) {
-                  currentUser = session.user;
-                  const { data: profile } = await supabaseClient
-                      .from('profiles')
-                      .select('organization_id, email')
-                      .eq('id', currentUser.id)
-                      .maybeSingle();
-                  currentProfile = profile;
-              }
+          if (window.cpSupabase) supabaseClient = window.cpSupabase;
+          const { data: { session } } = await supabaseClient.auth.getSession();
+          if (session?.user) {
+              currentUser = session.user;
+              const { data: profile } = await supabaseClient
+                  .from('profiles')
+                  .select('organization_id, email')
+                  .eq('id', currentUser.id)
+                  .maybeSingle();
+              currentProfile = profile;
           }
       } catch (_) {}
   }
@@ -886,7 +900,7 @@ function getCompanyNote(company) {
       // Require a fully-loaded profile — RLS WITH CHECK requires exact matches on
       // user_email and organization_id against profiles. Skipping the write is
       // safer than sending mismatched values that will be rejected anyway.
-      if (!currentUser || !currentProfile?.email) return;
+      if (!currentUser || !currentProfile?.email) return null;
 
       const targetCompany = (company && company.trim()) ? company.trim() : null;
       const targetRole    = (role    && role.trim())    ? role.trim()    : null;
@@ -894,19 +908,104 @@ function getCompanyNote(company) {
           ? industry.trim() : null;
 
       try {
-          const { error } = await supabaseClient.from('interview_prep_events').insert({
+          const { data, error } = await supabaseClient.from('interview_prep_events').insert({
               user_id:         currentUser.id,
               user_email:      currentProfile.email,
               organization_id: currentProfile.organization_id || null,
               target_company:  targetCompany,
               target_role:     targetRole,
               industry:        targetIndustry
-          });
+          }).select('id').single();
           if (error) console.warn('[interview_prep_events] insert failed:', error);
+          return data ? data.id : null;
       } catch (err) {
           console.warn('[interview_prep_events] insert threw:', err);
+          return null;
       }
   }
+
+  // ── Full results, private to the student ───────────────────────────────────
+  // Goes to saved_work, never to interview_prep_events: school staff can read that table.
+  async function savePrep(eventId, content) {
+      if (!eventId || !currentUser) return false;
+      try {
+          const { error } = await supabaseClient.from('saved_work')
+              .insert({ user_id: currentUser.id, event_id: eventId, kind: 'interview_prep', content });
+          if (error) console.warn('[saved_work] insert failed:', error);
+          return !error;
+      } catch (err) {
+          console.warn('[saved_work] insert threw:', err);
+          return false;
+      }
+  }
+  function setSaveNote(text, failed) {
+      const el = $('ipg-save-note');
+      el.textContent = text;
+      el.classList.toggle('failed', !!failed);
+  }
+
+  const SKILLS_NOTE = 'Prepare a specific, quantified example for each skill. The best skill stories follow: what the task was, how you applied the skill, and what measurably improved as a result.';
+  let lastPrep = null;
+  function prepSections(c) {
+      return [
+          { title: 'Behavioral questions', items: c.behavioral },
+          { title: 'Technical questions', items: (c.techNote ? [{ q: 'Level focus', g: c.techNote }] : []).concat(c.technical) },
+          { title: 'Ask the interviewer', items: c.ask },
+          { title: '48-hour checklist', items: c.notes.map(n => ({ q: n.label, g: n.text })), bullets: c.checklist },
+          { title: 'Red flags to avoid', bullets: c.redflags }
+      ];
+  }
+  function prepMeta(c) {
+      return [c.company ? 'Targeting: ' + c.company : '', c.skills ? 'Skills: ' + c.skills : ''].filter(Boolean).join(' \u00b7 ');
+  }
+  // Copies text even where the page around this one has not allowed clipboard access.
+  function cpCopy(text) {
+    function manual() {
+      return new Promise(function(ok, no) {
+        var y = window.scrollY, a = document.activeElement, t = document.createElement('textarea'), done = false;
+        t.value = text; t.setAttribute('readonly', ''); t.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px';
+        document.body.appendChild(t); t.focus({ preventScroll: true }); t.select(); t.setSelectionRange(0, text.length);
+        try { done = document.execCommand('copy'); } catch (err) {}
+        t.remove(); if (a && a.focus) a.focus({ preventScroll: true }); if (window.scrollY !== y) window.scrollTo(0, y);
+        if (done) ok(); else no(new Error('copy blocked'));
+      });
+    }
+    return navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(text).catch(manual) : manual();
+  }
+  // Prints only this result, with every section open. Text goes in as text, never as code.
+  function cpPrintWork(title, meta, sections) {
+    var old = document.getElementById('cpPrint'); if (old) old.remove();
+    var root = document.createElement('div'); root.id = 'cpPrint';
+    function add(tag, text, parent) { var e = document.createElement(tag); e.textContent = text; (parent || root).appendChild(e); return e; }
+    add('h1', title);
+    if (meta) add('p', meta).className = 'm';
+    sections.forEach(function(s) {
+      if (s.title) add('h2', s.title);
+      (s.items || []).forEach(function(i) { var d = document.createElement('div'); d.className = 'i'; root.appendChild(d); if (i.q) add('h3', i.q, d); add('p', i.g, d); });
+      if (s.bullets) { var ul = document.createElement('ul'); root.appendChild(ul); s.bullets.forEach(function(b) { add('li', b, ul); }); }
+      if (s.text) add('div', s.text).className = 't';
+    });
+    document.body.appendChild(root);
+    document.documentElement.classList.add('cp-printing');
+    var done = function() { document.documentElement.classList.remove('cp-printing'); root.remove(); window.removeEventListener('afterprint', done); };
+    window.addEventListener('afterprint', done);
+    window.print();
+  }
+
+  $('ipg-print').addEventListener('click', () => {
+      if (lastPrep) cpPrintWork('Interview prep: ' + lastPrep.role + ', ' + lastPrep.level, prepMeta(lastPrep), prepSections(lastPrep));
+  });
+  $('ipg-copy').addEventListener('click', () => {
+      if (!lastPrep) return;
+      const text = ['Interview prep: ' + lastPrep.role + ', ' + lastPrep.level, prepMeta(lastPrep)].filter(Boolean).join('\n') + '\n\n' +
+          prepSections(lastPrep).map(s => s.title.toUpperCase() + '\n' +
+              (s.items || []).map(i => i.q + '\n' + i.g).concat((s.bullets || []).map(b => '- ' + b)).join('\n\n')).join('\n\n');
+      const btn = $('ipg-copy');
+      cpCopy(text).then(() => {
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = 'Copy all'; }, 2000);
+      }).catch(() => setSaveNote('Could not copy automatically. Use Print instead.', true));
+  });
 
   document.querySelectorAll('.ipg-tab').forEach(tab => {
     tab.addEventListener('click', () => {
@@ -965,7 +1064,9 @@ function getCompanyNote(company) {
     });
   }
 
+  let generating = false;
   $('ipg-submit').addEventListener('click', async () => {
+    if (generating) return;   // a double click must not save twice
     const role = $('ipg-role').value;
     const level = $('ipg-level').value;
     const company = $('ipg-company').value.trim();
@@ -989,7 +1090,7 @@ function getCompanyNote(company) {
     const levelData = LEVEL_DATA[level] || { behavioral: [], ask: [], checklist: [], redflags: [], techNote: '' };
 
     // Header
-    $('ipg-results-title').textContent = role + ' — ' + level;
+    $('ipg-results-title').textContent = role + ' \u00b7 ' + level;
     let meta = '';
     if (company) meta += 'Targeting: <strong>' + escapeHtml(company) + '</strong>';
     if (skills) meta += (meta ? ' &nbsp;·&nbsp; ' : '') + 'Skills: ' + escapeHtml(skills);
@@ -1001,7 +1102,7 @@ function getCompanyNote(company) {
       cta.innerHTML = `<a class="ipg-cta-link" href="https://clover-path.com/dashboard/company-research-hub" target="_blank" rel="noopener">
         <div class="ipg-cta-text">
           <div class="ipg-cta-title">Research your target company</div>
-          <div class="ipg-cta-sub">Get the ins and outs of ${escapeHtml(company)}: culture, values, recent news, and the talking points that help you stand out.</div>
+          <div class="ipg-cta-sub">Get the ins and outs of ${escapeHtml(company)}: culture, values, recent news, and the talking points that help you stand out. Opens in a new tab, so your prep stays open here.</div>
         </div>
         <span class="ipg-cta-btn">Open Research Hub<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-left:2px"><path d="M5 12h14M12 5l7 7-7 7"/></svg></span>
       </a>`;
@@ -1038,7 +1139,11 @@ function getCompanyNote(company) {
     if (levelNote) checkHtml += `<div class="ipg-skills-note"><strong>Level note:</strong> ${levelNote}</div>`;
     const compNote = getCompanyNote(company);
     if (compNote) checkHtml += `<div class="ipg-skills-note"><strong>Company context:</strong> ${escapeHtml(compNote)}</div>`;
-    if (skills) checkHtml += `<div class="ipg-skills-note"><strong>Your skills (${escapeHtml(skills)}):</strong> Prepare a specific, quantified example for each skill. The best skill stories follow: what the task was, how you applied the skill, and what measurably improved as a result.</div>`;
+    const checkNotes = [];
+    if (levelNote) checkNotes.push({ label: 'Level note', text: levelNote });
+    if (compNote) checkNotes.push({ label: 'Company context', text: compNote });
+    if (skills) checkNotes.push({ label: 'Your skills (' + skills + ')', text: SKILLS_NOTE });
+    if (skills) checkHtml += `<div class="ipg-skills-note"><strong>Your skills (${escapeHtml(skills)}):</strong> ${SKILLS_NOTE}</div>`;
     checkHtml += buildChecklist(checkItems);
     $('list-checklist').innerHTML = checkHtml;
     initChecklist();
@@ -1062,7 +1167,19 @@ function getCompanyNote(company) {
     $('panel-behavioral').classList.add('active');
 
     // Log usage to admin dashboard event table
-    await logInterviewPrep(role, company, industry);
+    lastPrep = { v: 1, role, level, company, skills, behavioral, technical: data.technical, techNote: levelData.techNote, ask, checklist: checkItems, notes: checkNotes, redflags };
+    const thisPrep = lastPrep;
+    generating = true;
+    setSaveNote('Saving...');
+    (async () => {
+      let saved = false;
+      try {
+        await ready;   // a quick click can land before the login check finishes
+        const eventId = await logInterviewPrep(role, company, industry);
+        saved = await savePrep(eventId, thisPrep);
+      } finally { generating = false; }
+      setSaveNote(saved ? 'Saved to your Activity, so you can reopen it from your dashboard any time. Career services can\u2019t see this text.' : 'We couldn\u2019t save this one. Print or copy it before you leave this page.', !saved);
+    })();
 
     setTimeout(() => $('ipg-results').scrollIntoView({behavior:'smooth',block:'start'}), 100);
   });
@@ -1080,7 +1197,7 @@ function getCompanyNote(company) {
   });
 
   // Init auth on load
-  initAuth();
+  const ready = initAuth();
 })();
 
 // Height reporting for Webflow iframe embed

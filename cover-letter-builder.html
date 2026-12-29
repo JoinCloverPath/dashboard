@@ -508,6 +508,8 @@
                     <button class="clb-copy-btn" id="clbCopyBtn" onclick="clbCopy()">Copy</button>
                 </div>
 
+                <div id="clbSaveNote" role="status" style="font-size:13px;line-height:1.5;color:#666;margin:0 0 16px"></div>
+
                 <div class="clb-action-row">
                     <button class="clb-action-btn" onclick="clbVariation()">Try Another Variation</button>
                     <button class="clb-action-btn" onclick="clbReset()">Start Over</button>
@@ -539,27 +541,21 @@
     // ── Auth ───────────────────────────────────────────────────────────────────
     var clbCurrentUser    = null;
     var clbCurrentProfile = null;
+    var clbReady = null;
 
     async function clbInitAuth() {
         try {
             // Prefer globals set by the site-wide footer script if present
-            if (window.cpSupabase) {
-                var s1 = await window.cpSupabase.auth.getSession();
-                if (s1 && s1.data && s1.data.session && s1.data.session.user) {
-                    clbCurrentUser = s1.data.session.user;
-                    clbCurrentProfile = window.cpEntitlement;
-                }
-            } else {
-                var s2 = await clbSupabase.auth.getSession();
-                if (s2 && s2.data && s2.data.session && s2.data.session.user) {
-                    clbCurrentUser = s2.data.session.user;
-                    var pRes = await clbSupabase
-                        .from('profiles')
-                        .select('organization_id, email')
-                        .eq('id', clbCurrentUser.id)
-                        .maybeSingle();
-                    clbCurrentProfile = pRes && pRes.data ? pRes.data : null;
-                }
+            if (window.cpSupabase) clbSupabase = window.cpSupabase;
+            var s2 = await clbSupabase.auth.getSession();
+            if (s2 && s2.data && s2.data.session && s2.data.session.user) {
+                clbCurrentUser = s2.data.session.user;
+                var pRes = await clbSupabase
+                    .from('profiles')
+                    .select('organization_id, email')
+                    .eq('id', clbCurrentUser.id)
+                    .maybeSingle();
+                clbCurrentProfile = pRes && pRes.data ? pRes.data : null;
             }
         } catch (_) {}
     }
@@ -569,7 +565,8 @@
         // Require a fully-loaded profile — RLS WITH CHECK requires exact matches
         // on user_email and organization_id against profiles. Skipping the write
         // is safer than sending mismatched values that will be rejected anyway.
-        if (!clbCurrentUser || !clbCurrentProfile || !clbCurrentProfile.email) return;
+        await clbReady;   // a quick click can land before the login check finishes
+        if (!clbCurrentUser || !clbCurrentProfile || !clbCurrentProfile.email) return null;
 
         var targetCompany = (company && company.trim()) ? company.trim() : null;
         var targetRole    = (position && position.trim()) ? position.trim() : null;
@@ -581,11 +578,49 @@
                 organization_id: clbCurrentProfile.organization_id || null,
                 target_company:  targetCompany,
                 target_role:     targetRole
-            });
+            }).select('id').single();
             if (res && res.error) console.warn('[cover_letter_events] insert failed:', res.error);
+            return res && res.data ? res.data.id : null;
         } catch (err) {
             console.warn('[cover_letter_events] insert threw:', err);
         }
+    }
+
+    // ── Full text, private to the student ──────────────────────────────────────
+    // Goes to saved_work, never to the events table: school staff can read that table.
+    // Each different version the student sees is kept, so trying another one never loses the first.
+    var clbWork = null, clbQueue = Promise.resolve();
+    function clbStartWork(eventPromise, content, text) {
+        clbWork = { eventId: null, event: eventPromise, content: content, count: 0 };
+        content.versions = [];
+        clbAddVersion(text);
+    }
+    function clbAddVersion(text) {
+        var work = clbWork;
+        if (!work || work.content.versions.indexOf(text) !== -1) return;
+        work.content.versions.push(text);
+        var snapshot = JSON.parse(JSON.stringify(work.content));
+        clbNote('Saving...');
+        clbQueue = clbQueue.then(async function() {
+            var ok = false;
+            try {
+                if (!work.eventId) work.eventId = await work.event;
+                if (work.eventId && clbCurrentUser) {
+                    var res = await clbSupabase.from('saved_work').upsert(
+                        { user_id: clbCurrentUser.id, event_id: work.eventId, kind: 'cover_letter', content: snapshot },
+                        { onConflict: 'user_id,event_id' });
+                    if (res.error) console.warn('[saved_work] save failed:', res.error);
+                    ok = !res.error;
+                }
+            } catch (err) { console.warn('[saved_work] save threw:', err); }
+            if (work === clbWork) clbNote(ok ? 'Saved to your Activity, so you can reopen it from your dashboard any time. Career services can\u2019t see this text.' : 'We couldn\u2019t save this one. Copy it before you leave this page.', !ok);
+        });
+    }
+    function clbNote(text, failed) {
+        var el = document.getElementById('clbSaveNote');
+        el.textContent = text;
+        el.style.color = failed ? '#8a5a10' : '#666';
+        el.style.fontWeight = failed ? '600' : '400';
     }
 
     window.clbSetTone = function(tone, el) {
@@ -824,7 +859,7 @@
 
             // Log to admin dashboard event table. clbVariation() bypasses this
             // function entirely, so variations naturally don't log.
-            logCoverLetter(d.company, d.position);
+            clbStartWork(logCoverLetter(d.company, d.position), { v: 1, company: d.company, role: d.position }, letter);
 
             setTimeout(function() {
                 document.getElementById('clbOutput').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -838,6 +873,7 @@
         clbVariantIndex = (clbVariantIndex + 1) % 2;
         var letter = clbBuildLetter(clbLastData, clbTone, clbVariantIndex);
         document.getElementById('clbLetterContent').textContent = letter;
+        clbAddVersion(letter);
         setTimeout(reportHeight, 100);
     };
 
@@ -852,10 +888,24 @@
         }, 100);
     };
 
+  // Copies text even where the page around this one has not allowed clipboard access.
+  function cpCopy(text) {
+    function manual() {
+      return new Promise(function(ok, no) {
+        var y = window.scrollY, a = document.activeElement, t = document.createElement('textarea'), done = false;
+        t.value = text; t.setAttribute('readonly', ''); t.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px';
+        document.body.appendChild(t); t.focus({ preventScroll: true }); t.select(); t.setSelectionRange(0, text.length);
+        try { done = document.execCommand('copy'); } catch (err) {}
+        t.remove(); if (a && a.focus) a.focus({ preventScroll: true }); if (window.scrollY !== y) window.scrollTo(0, y);
+        if (done) ok(); else no(new Error('copy blocked'));
+      });
+    }
+    return navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(text).catch(manual) : manual();
+  }
     window.clbCopy = function() {
         var text = document.getElementById('clbLetterContent').textContent;
         var btn = document.getElementById('clbCopyBtn');
-        navigator.clipboard.writeText(text).then(function() {
+        cpCopy(text).then(function() {
             var orig = btn.textContent;
             btn.textContent = 'Copied!';
             btn.classList.add('copied');
@@ -902,7 +952,7 @@
     reportHeight();
 
     // Init auth on module load
-    clbInitAuth();
+    clbReady = clbInitAuth();
 
 })();
 </script>
